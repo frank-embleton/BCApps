@@ -7,6 +7,8 @@ namespace Microsoft.Integration.Shopify.Test;
 
 using Microsoft.Finance.Currency;
 using Microsoft.Finance.SalesTax;
+using Microsoft.Foundation.Shipping;
+using Microsoft.Inventory.Item;
 using Microsoft.Integration.Shopify;
 using Microsoft.Inventory.Location;
 using Microsoft.Sales.Document;
@@ -1256,6 +1258,117 @@ codeunit 139611 "Shpfy Order Refund Test"
 
         // [THEN] It throws the pending-transactions error
         LibraryAssert.ExpectedError('This refund cannot be used to create a credit memo or return order yet because it has one or more pending transactions. The refunded amount is only final once the related transactions succeed. Retry after the transactions are no longer pending.');
+    end;
+
+    [Test]
+    procedure RefundShippingUsesMappedGLAccount()
+    begin
+        VerifyRefundShippingMapping("Sales Line Type"::"G/L Account", true);
+    end;
+
+    [Test]
+    procedure RefundShippingUsesMappedItem()
+    begin
+        VerifyRefundShippingMapping("Sales Line Type"::Item, true);
+    end;
+
+    [Test]
+    procedure RefundShippingWithoutMappingUsesShopAccount()
+    begin
+        VerifyRefundShippingMapping("Sales Line Type"::" ", false);
+    end;
+
+    [Test]
+    procedure RefundShippingWithBlankMappingUsesShopAccount()
+    begin
+        VerifyRefundShippingMapping("Sales Line Type"::" ", true);
+    end;
+
+    [Test]
+    procedure RefundShippingWithItemChargeMappingUsesShopAccount()
+    begin
+        VerifyRefundShippingMapping("Sales Line Type"::"Charge (Item)", true);
+    end;
+
+    local procedure VerifyRefundShippingMapping(ShippingChargesType: Enum "Sales Line Type"; CreateMapping: Boolean)
+    var
+        RefundHeader: Record "Shpfy Refund Header";
+        RefundShippingLine: Record "Shpfy Refund Shipping Line";
+        ShipmentMethodMapping: Record "Shpfy Shipment Method Mapping";
+        Shop: Record "Shpfy Shop";
+        Item: Record Item;
+        ShippingAgent: Record "Shipping Agent";
+        ShippingAgentServices: Record "Shipping Agent Services";
+        SalesHeader: Record "Sales Header";
+        SalesLine: Record "Sales Line";
+        LibraryInventory: Codeunit "Library - Inventory";
+        LibraryERM: Codeunit "Library - ERM";
+        IReturnRefundProcess: Interface "Shpfy IReturnRefund Process";
+        ShippingTime: DateFormula;
+        ExpectedType: Enum "Sales Line Type";
+        ExpectedNo: Code[20];
+    begin
+        // [GIVEN] A shipping-only refund and an optional shipment mapping for its shop and title.
+        Initialize();
+        RefundHeader.Get(ShopifyIds.Get('Refund').Get(2));
+        Shop.Get(RefundHeader."Shop Code");
+        RefundShippingLine.Init();
+        RefundShippingLine."Refund Id" := RefundHeader."Refund Id";
+        RefundShippingLine."Refund Shipping Line Id" := Any.IntegerInRange(100000, 999999);
+        // Exercise truncation to the 50-character mapping key while retaining the full description.
+        RefundShippingLine.Title := PadStr('Refund shipping mapping test ', 75, 'x');
+        RefundShippingLine."Subtotal Amount" := RefundHeader."Total Refunded Amount";
+        RefundShippingLine."Presentment Subtotal Amount" := RefundHeader."Total Refunded Amount";
+        RefundShippingLine.Insert();
+        ExpectedType := "Sales Line Type"::"G/L Account";
+        ExpectedNo := Shop."Shipping Charges Account";
+
+        if CreateMapping then begin
+            LibraryInventory.CreateShippingAgent(ShippingAgent);
+            Evaluate(ShippingTime, '<1W>');
+            LibraryInventory.CreateShippingAgentService(ShippingAgentServices, ShippingAgent.Code, ShippingTime);
+            ShipmentMethodMapping.Init();
+            ShipmentMethodMapping."Shop Code" := Shop.Code;
+            ShipmentMethodMapping.Name := CopyStr(RefundShippingLine.Title, 1, MaxStrLen(ShipmentMethodMapping.Name));
+            ShipmentMethodMapping."Shipping Charges Type" := ShippingChargesType;
+            ShipmentMethodMapping."Shipping Agent Code" := ShippingAgent.Code;
+            ShipmentMethodMapping."Shipping Agent Service Code" := ShippingAgentServices.Code;
+            case ShippingChargesType of
+                "Sales Line Type"::"G/L Account":
+                    ShipmentMethodMapping."Shipping Charges No." := LibraryERM.CreateGLAccountWithSalesSetup();
+                "Sales Line Type"::Item:
+                    begin
+                        LibraryInventory.CreateItem(Item);
+                        ShipmentMethodMapping."Shipping Charges No." := Item."No.";
+                    end;
+            end;
+            ShipmentMethodMapping.Insert(true);
+            if ShippingChargesType in ["Sales Line Type"::"G/L Account", "Sales Line Type"::Item] then begin
+                ExpectedType := ShippingChargesType;
+                ExpectedNo := ShipmentMethodMapping."Shipping Charges No.";
+            end;
+        end;
+
+        // [WHEN] A credit memo is created from the refund.
+        IReturnRefundProcess := Enum::"Shpfy ReturnRefund ProcessType"::"Auto Create Credit Memo";
+        SalesHeader := IReturnRefundProcess.CreateSalesDocument(Enum::"Shpfy Source Document Type"::Refund, RefundHeader."Refund Id");
+
+        // Restore shared fixtures before assertions so an assertion failure cannot leave them changed.
+        RefundShippingLine.Delete();
+        if CreateMapping then
+            ShipmentMethodMapping.Delete();
+        ResetProcessOnRefund(RefundHeader."Refund Id");
+
+        // [THEN] The shipping line uses the mapped type/number or the shop account, and mapping carrier details.
+        SalesLine.SetRange("Document Type", SalesHeader."Document Type");
+        SalesLine.SetRange("Document No.", SalesHeader."No.");
+        SalesLine.SetRange("Shpfy Refund Shipping Line Id", RefundShippingLine."Refund Shipping Line Id");
+        SalesLine.FindFirst();
+        LibraryAssert.AreEqual(ExpectedType, SalesLine.Type, 'Shipping line type must match the mapping or fallback.');
+        LibraryAssert.AreEqual(ExpectedNo, SalesLine."No.", 'Shipping line number must match the mapping or fallback.');
+        LibraryAssert.AreEqual(ShippingAgent.Code, SalesLine."Shipping Agent Code", 'Shipping agent must come from the mapping.');
+        LibraryAssert.AreEqual(ShippingAgentServices.Code, SalesLine."Shipping Agent Service Code", 'Shipping agent service must come from the mapping.');
+        LibraryAssert.AreEqual(RefundShippingLine.Title, SalesLine.Description, 'Shipping description must retain the refund title.');
     end;
 
     local procedure Initialize()

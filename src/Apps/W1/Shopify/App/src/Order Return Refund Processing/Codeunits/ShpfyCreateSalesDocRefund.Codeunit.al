@@ -385,6 +385,7 @@ codeunit 30246 "Shpfy Create Sales Doc. Refund"
     local procedure CreateSalesLinesFromRefundShippingLines(RefundHeader: Record "Shpfy Refund Header"; var SalesHeader: Record "Sales Header"; var LineNo: Integer)
     var
         RefundShippingLine: Record "Shpfy Refund Shipping Line";
+        ShipmentMethodMapping: Record "Shpfy Shipment Method Mapping";
         OrderHeader: Record "Shpfy Order Header";
         SalesLine: Record "Sales Line";
     begin
@@ -399,9 +400,20 @@ codeunit 30246 "Shpfy Create Sales Doc. Refund"
                 SalesLine.Validate("Line No.", LineNo);
                 SalesLine.Insert(true);
 
-                SalesLine.Validate(Type, "Sales Line Type"::"G/L Account");
-                Shop.TestField("Shipping Charges Account");
-                SalesLine.Validate("No.", Shop."Shipping Charges Account");
+                Clear(ShipmentMethodMapping);
+                if ShipmentMethodMapping.Get(Shop.Code, CopyStr(RefundShippingLine.Title, 1, MaxStrLen(ShipmentMethodMapping.Name))) and
+                   not (ShipmentMethodMapping."Shipping Charges Type" in ["Sales Line Type"::" ", "Sales Line Type"::"Charge (Item)"])
+                then begin
+                    ShipmentMethodMapping.TestField("Shipping Charges No.");
+                    SalesLine.Validate(Type, ShipmentMethodMapping."Shipping Charges Type");
+                    SalesLine.Validate("No.", ShipmentMethodMapping."Shipping Charges No.");
+                end else begin
+                    SalesLine.Validate(Type, "Sales Line Type"::"G/L Account");
+                    Shop.TestField("Shipping Charges Account");
+                    SalesLine.Validate("No.", Shop."Shipping Charges Account");
+                end;
+                SalesLine.Validate("Shipping Agent Code", ShipmentMethodMapping."Shipping Agent Code");
+                SalesLine.Validate("Shipping Agent Service Code", ShipmentMethodMapping."Shipping Agent Service Code");
                 SalesLine.Validate(Description, RefundShippingLine.Title);
                 SalesLine.Validate(Quantity, 1);
                 OrderHeader.Get(RefundHeader."Order Id");
